@@ -1,0 +1,112 @@
+[
+  {
+    "id": "f-001",
+    "title": "Race condition double-charges customers on checkout retry",
+    "severity": "critical",
+    "status": "open",
+    "file": "src/lib/checkout.ts",
+    "line": 142,
+    "description": "When a customer retries a stalled checkout, two charge requests can pass the `status !== \"paid\"` guard before either one commits. Stripe receives both and the customer is billed twice. Fix: make the charge idempotent per order and bail out early once the order is marked paid.",
+    "beforeCode": "export async function retryCharge(orderId: string) {\n  const order = await db.orders.find(orderId)\n  if (order.status !== \"paid\") {\n    await stripe.charges.create({\n      amount: order.total,\n      source: order.card,\n    })\n    await db.orders.update(orderId, { status: \"paid\" })\n  }\n}",
+    "afterCode": "export async function retryCharge(orderId: string) {\n  const order = await db.orders.find(orderId)\n  if (order.status === \"paid\") return\n  await stripe.charges.create(\n    { amount: order.total, source: order.card },\n    { idempotencyKey: `charge-${orderId}` },\n  )\n  await db.orders.update(orderId, { status: \"paid\" })\n}"
+  },
+  {
+    "id": "f-002",
+    "title": "WebSocket upgrade requests skip JWT verification",
+    "severity": "critical",
+    "status": "fixed",
+    "file": "src/server/ws.ts",
+    "line": 57,
+    "description": "The HTTP routes verify the session token in middleware, but the raw `upgrade` handler promoted any socket to an authenticated connection. Anyone who knew the endpoint could subscribe to live billing events for every tenant. Fixed by verifying the JWT during the upgrade handshake and destroying unauthenticated sockets.",
+    "beforeCode": "server.on(\"upgrade\", (req, socket, head) => {\n  wss.handleUpgrade(req, socket, head, (ws) => {\n    // no token check — every socket is trusted\n    wss.emit(\"connection\", ws, req)\n  })\n})",
+    "afterCode": "server.on(\"upgrade\", async (req, socket, head) => {\n  const user = await verifyJwt(req.headers[\"sec-websocket-protocol\"])\n  if (!user) return socket.destroy()\n  wss.handleUpgrade(req, socket, head, (ws) => {\n    wss.emit(\"connection\", ws, req, user)\n  })\n})"
+  },
+  {
+    "id": "f-003",
+    "title": "N+1 query loads every invoice line per subscription",
+    "severity": "high",
+    "status": "open",
+    "file": "src/api/subscriptions/route.ts",
+    "line": 88,
+    "description": "The subscriptions endpoint fetches the team's subscriptions, then issues one extra query per subscription for its invoice lines. A team with 300 subscriptions triggers 301 round-trips and a 4–6 s response. A single JOIN via `include` brings it back under 100 ms.",
+    "beforeCode": "const subs = await db.subscription.findMany({\n  where: { teamId },\n})\nfor (const sub of subs) {\n  sub.lines = await db.invoiceLine.findMany({\n    where: { subscriptionId: sub.id },\n  })\n}",
+    "afterCode": "const subs = await db.subscription.findMany({\n  where: { teamId },\n  include: { lines: true }, // one JOIN instead of 1 + N queries\n})"
+  },
+  {
+    "id": "f-004",
+    "title": "Unbounded page size lets one request pull the whole audit log",
+    "severity": "high",
+    "status": "open",
+    "file": "src/api/audit-log/route.ts",
+    "line": 31,
+    "description": "The `limit` query param is passed straight to the database, so `?limit=250000` serializes a quarter-million rows in one response, pinning the Node event loop and starving every other request. Clamp the page size at the API boundary.",
+    "beforeCode": "const limit = Number(searchParams.get(\"limit\")) || 50\nconst rows = await db.auditLog.findMany({\n  take: limit,\n  orderBy: { createdAt: \"desc\" },\n})",
+    "afterCode": "const MAX_PAGE_SIZE = 200\nconst requested = Number(searchParams.get(\"limit\")) || 50\nconst limit = Math.min(Math.max(requested, 1), MAX_PAGE_SIZE)\nconst rows = await db.auditLog.findMany({\n  take: limit,\n  orderBy: { createdAt: \"desc\" },\n})"
+  },
+  {
+    "id": "f-005",
+    "title": "User search re-filters and re-renders 5k rows on every keystroke",
+    "severity": "high",
+    "status": "fixed",
+    "file": "src/components/UserTable.tsx",
+    "line": 204,
+    "description": "Each keystroke in the admin user search filtered the full 5,000-row list synchronously inside render, freezing typing for ~400 ms per character. Fixed with `useDeferredValue` plus a memoized filter so typing stays responsive while the table catches up.",
+    "beforeCode": "<Input onChange={(e) => setQuery(e.target.value)} />\n{users\n  .filter((u) => u.name.includes(query))\n  .map(renderRow)}",
+    "afterCode": "const deferredQuery = useDeferredValue(query)\nconst visible = useMemo(\n  () => users.filter((u) => u.name.includes(deferredQuery)),\n  [users, deferredQuery],\n)\n{visible.map(renderRow)}"
+  },
+  {
+    "id": "f-006",
+    "title": "Stripe webhook handler swallows signature verification errors",
+    "severity": "medium",
+    "status": "open",
+    "file": "src/api/webhooks/stripe.ts",
+    "line": 19,
+    "description": "A bare `catch {}` around `constructEvent` means forged or malformed webhook payloads are processed as if they were verified — and the non-null assertion hides it from the compiler. Reject with a 400 and log the failure instead.",
+    "beforeCode": "let event\ntry {\n  event = stripe.webhooks.constructEvent(body, sig, secret)\n} catch {\n  // ignore malformed events\n}\nawait handleEvent(event!)",
+    "afterCode": "let event: Stripe.Event\ntry {\n  event = stripe.webhooks.constructEvent(body, sig, secret)\n} catch (err) {\n  logger.warn(\"stripe signature verification failed\", { err })\n  return new Response(\"invalid signature\", { status: 400 })\n}\nawait handleEvent(event)"
+  },
+  {
+    "id": "f-007",
+    "title": "Dashboard bundle ships moment.js with all locales (312 kB)",
+    "severity": "medium",
+    "status": "fixed",
+    "file": "src/app/dashboard/page.tsx",
+    "line": 3,
+    "description": "moment.js and its full locale bundle were imported for a single date format call, adding 312 kB gzipped to the dashboard's first load. Replaced with the built-in `Intl.DateTimeFormat` — zero bytes shipped, same output.",
+    "beforeCode": "import moment from \"moment\"\n\nexport const formatDate = (d: string) =>\n  moment(d).format(\"MMM D, YYYY\")",
+    "afterCode": "const fmt = new Intl.DateTimeFormat(\"en-US\", {\n  month: \"short\",\n  day: \"numeric\",\n  year: \"numeric\",\n})\n\nexport const formatDate = (d: string) => fmt.format(new Date(d))"
+  },
+  {
+    "id": "f-008",
+    "title": "Plan seat limits enforced client-side only",
+    "severity": "medium",
+    "status": "open",
+    "file": "src/lib/plan-limits.ts",
+    "line": 66,
+    "description": "The seat-limit check lives only in the settings page component; a direct POST to `/api/team/invite` bypasses it entirely, so free-tier teams can invite unlimited members. Enforce the limit in the route handler where the invite is actually created.",
+    "beforeCode": "// SettingsPage.tsx — the only place seats are checked\nif (team.seats >= plan.maxSeats) {\n  toast.error(\"Seat limit reached\")\n  return\n}\nawait api.post(\"/api/team/invite\", { email })",
+    "afterCode": "// api/team/invite/route.ts — enforced at the boundary\nconst team = await getTeam(session)\nif (team.seats >= team.plan.maxSeats) {\n  return NextResponse.json(\n    { error: \"seat_limit_reached\" },\n    { status: 402 },\n  )\n}"
+  },
+  {
+    "id": "f-009",
+    "title": "Legacy billing form uses deprecated componentWillReceiveProps",
+    "severity": "low",
+    "status": "open",
+    "file": "src/components/BillingForm.jsx",
+    "line": 41,
+    "description": "The last class component in the codebase relies on `componentWillReceiveProps`, which React 19 removes. It blocks the React upgrade the perf work depends on. Migrate to `getDerivedStateFromProps` now (or convert to hooks with the rest of the form work).",
+    "beforeCode": "componentWillReceiveProps(next) {\n  if (next.plan !== this.props.plan) {\n    this.setState({ draft: next.plan })\n  }\n}",
+    "afterCode": "static getDerivedStateFromProps(props, state) {\n  return props.plan !== state.lastPlan\n    ? { draft: props.plan, lastPlan: props.plan }\n    : null\n}"
+  },
+  {
+    "id": "f-010",
+    "title": "Environment config duplicated across three drifting constants files",
+    "severity": "low",
+    "status": "open",
+    "file": "src/config/constants.ts",
+    "line": 12,
+    "description": "constants.ts, constants.prod.ts and constants.staging.ts each hardcode API URLs and retry limits, and they have already drifted (staging points at a decommissioned host). Collapse them into one zod-validated env schema that fails fast at boot.",
+    "beforeCode": "// constants.ts / constants.prod.ts / constants.staging.ts\n// three copies, already drifted apart\nexport const API_URL = \"https://api.acme-staging.dev\"\nexport const RETRY_LIMIT = 3",
+    "afterCode": "import { z } from \"zod\"\n\nconst Env = z.object({\n  API_URL: z.string().url(),\n  RETRY_LIMIT: z.coerce.number().int().positive(),\n})\n\n// one schema, validated once, fails fast at boot\nexport const config = Env.parse(process.env)"
+  }
+]
