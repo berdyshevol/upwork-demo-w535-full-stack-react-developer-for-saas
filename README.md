@@ -1,5 +1,10 @@
 # PulseAudit — SaaS Health Audit Dashboard
 
+## Live demo
+
+https://upwork-demo-w535-full-stack-react-d.vercel.app
+
+
 Demo prototype for a full-stack React/Next.js "fix + build" engagement on an
 existing SaaS platform. It shows the deliverable of a rescue audit: a
 severity-ranked dashboard of bugs, performance issues and tech-debt items
